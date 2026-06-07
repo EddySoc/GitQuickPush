@@ -65,12 +65,72 @@ function Invoke-Git {
     return $LASTEXITCODE
 }
 
+function Write-StagedFiles {
+    param([switch]$UseLog)
+
+    $stagedFiles = & git diff --cached --name-status 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        if ($UseLog) {
+            Write-Log "  Kon staged bestanden niet uitlezen." ([System.Drawing.Color]::Salmon)
+        } else {
+            Write-Output '  Kon staged bestanden niet uitlezen.'
+        }
+        return
+    }
+
+    if (-not $stagedFiles) {
+        if ($UseLog) {
+            Write-Log "  Geen bestanden in staging." ([System.Drawing.Color]::DarkGray)
+        } else {
+            Write-Output '  Geen bestanden in staging.'
+        }
+        return
+    }
+
+    foreach ($line in $stagedFiles) {
+        $displayLine = $line
+        if ($line -match '^(?<status>[A-Z\?]{1,2})\s+(?<path>.+)$') {
+            $displayLine = "[$($Matches.status)] $($Matches.path)"
+        }
+        if ($UseLog) {
+            Write-Log "  $displayLine" ([System.Drawing.Color]::LightGray)
+        } else {
+            Write-Output "  $displayLine"
+        }
+    }
+}
+
+function Save-WorkflowLogToRepo {
+    param([string]$RepoPath)
+
+    if ([string]::IsNullOrWhiteSpace($RepoPath) -or -not (Test-Path $RepoPath)) {
+        return $null
+    }
+
+    $logFileName = 'GitQuickPush.log'
+    $logPath = Join-Path $RepoPath $logFileName
+    $timestamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+    $content = @(
+        "Git Quick Push log saved at: $timestamp"
+        "Script: $PSCommandPath"
+        ''
+        $txtLog.Text
+    ) -join "`r`n"
+
+    try {
+        Set-Content -Path $logPath -Value $content -Encoding UTF8
+        return $logPath
+    } catch {
+        return $null
+    }
+}
+
 function Handle-PushFailure {
     param([string]$OriginUrl)
 
     $outputText = ($script:LastGitOutput | ForEach-Object { [string]$_ }) -join "`n"
     if ($outputText -match "Repository not found|repository .* not found") {
-        Write-Log "`nGitHub-repository niet gevonden. Waarschijnlijk bestaat de repo nog niet op GitHub." ([System.Drawing.Color]::Salmon)
+        Write-Log "`nGitHub-repository niet gevonden; login/create-flow openen." ([System.Drawing.Color]::Salmon)
 
         if (-not [string]::IsNullOrWhiteSpace($OriginUrl)) {
             Write-Log "Maak deze repository eerst aan op GitHub:" ([System.Drawing.Color]::Khaki)
@@ -107,9 +167,82 @@ function Handle-PushFailure {
         return
     }
 
+    if (Open-GitHubRepoCreateFlow -RemoteUrl $OriginUrl) {
+        return
+    }
+
+    $outputText = ($script:LastGitOutput | ForEach-Object { [string]$_ }) -join "`n"
+    if ($outputText -match 'could not read Username|Authentication failed|permission denied|support for password authentication|terminal prompts disabled|invalid username or password') {
+        Write-Log "GitHub-authenticatie lijkt te ontbreken of te zijn verlopen." ([System.Drawing.Color]::Khaki)
+        $ghCmd = Get-Command gh -ErrorAction SilentlyContinue
+        if ($ghCmd) {
+            try {
+                Start-Process pwsh -ArgumentList @(
+                    '-NoExit',
+                    '-Command',
+                    'gh auth login; if ($LASTEXITCODE -eq 0) { gh auth status }'
+                ) | Out-Null
+                Write-Log "gh login-terminal geopend. Rond login af en probeer opnieuw." ([System.Drawing.Color]::Khaki)
+            } catch {
+                Write-Log "Kon gh login-terminal niet openen. Run handmatig: gh auth login" ([System.Drawing.Color]::Khaki)
+            }
+        } else {
+            Write-Log "GitHub CLI (gh) is niet gevonden. Installeer gh of log in via Git Credential Manager." ([System.Drawing.Color]::Khaki)
+        }
+        return
+    }
+
     Write-Log "`nPush mislukt! Controleer remote URL, branch en rechten." ([System.Drawing.Color]::Salmon)
 }
 
+
+function Open-GitHubRepoCreateFlow {
+    param([string]$RemoteUrl)
+
+    if ([string]::IsNullOrWhiteSpace($RemoteUrl)) {
+        return $false
+    }
+
+    $ghCmd = Get-Command gh -ErrorAction SilentlyContinue
+    if (-not $ghCmd) {
+        return $false
+    }
+
+    if ($RemoteUrl -notmatch 'https://github\.com/(?<owner>[^/]+)/(?<repo>[^/]+?)(?:\.git)?/?$') {
+        return $false
+    }
+
+    $ownerName = $Matches['owner']
+    $repoName = $Matches['repo']
+    $target = "$ownerName/$repoName"
+
+    $viewResult = & gh repo view $target 2>&1
+    if ($LASTEXITCODE -eq 0) {
+        return $false
+    }
+
+    $viewText = ($viewResult | ForEach-Object { [string]$_ }) -join "`n"
+    if ($viewText -match 'not found|Could not resolve|authentication required|not logged in|no git remotes') {
+        try {
+            Start-Process pwsh -ArgumentList @(
+                '-NoExit',
+                '-Command',
+                "gh auth login --web; gh auth status; gh repo create $target --public --confirm"
+            ) | Out-Null
+            Write-Log "GitHub repo bestaat nog niet of is niet zichtbaar; login/create-flow geopend." ([System.Drawing.Color]::Khaki)
+            return $true
+        } catch {
+            try {
+                Start-Process "https://github.com/login" | Out-Null
+            } catch {
+            }
+            Write-Log "Kon gh create/login-terminal niet openen. Open GitHub login in de browser en run daarna: gh auth login --web" ([System.Drawing.Color]::Khaki)
+            return $true
+        }
+    }
+
+    return $false
+}
 function Test-FetchFirstFailure {
     $outputText = ($script:LastGitOutput | ForEach-Object { [string]$_ }) -join "`n"
     return ($outputText -match "fetch first|remote contains work that you do not|non-fast-forward|Updates were rejected")
@@ -194,6 +327,173 @@ function Start-GitWorkflowJob {
             return $LASTEXITCODE
         }
 
+        function Write-StagedFiles {
+            $stagedFiles = & git diff --cached --name-status 2>&1
+            if ($LASTEXITCODE -ne 0) {
+                Write-Output '  Kon staged bestanden niet uitlezen.'
+                return
+            }
+
+            if (-not $stagedFiles) {
+                Write-Output '  Geen bestanden in staging.'
+                return
+            }
+
+            foreach ($line in $stagedFiles) {
+                $displayLine = $line
+                if ($line -match '^(?<status>[A-Z\?]{1,2})\s+(?<path>.+)$') {
+                    $displayLine = "[$($Matches.status)] $($Matches.path)"
+                }
+                Write-Output "  $displayLine"
+            }
+        }
+
+        function Open-GitHubRepoCreateFlow {
+            param([string]$RemoteUrl)
+
+            if ([string]::IsNullOrWhiteSpace($RemoteUrl)) {
+                return $false
+            }
+
+            if ($RemoteUrl -notmatch 'https://github\.com/(?<owner>[^/]+)/(?<repo>[^/]+?)(?:\.git)?/?$') {
+                Write-Output 'Preflight overgeslagen: remote is geen GitHub URL.'
+                return $false
+            }
+
+            $ownerName = $Matches['owner']
+            $repoName = $Matches['repo']
+            $encodedRepoName = [System.Uri]::EscapeDataString($repoName)
+            $createUrl = "https://github.com/new?name=$encodedRepoName"
+
+            Write-Output 'Preflight: remote check via git ls-remote...'
+            $probeResult = & git ls-remote --heads origin 2>&1
+            foreach ($line in $probeResult) {
+                $workflowOutput += [string]$line
+                Write-Output $line
+            }
+
+            if ($LASTEXITCODE -eq 0) {
+                Write-Output 'Preflight OK: remote repository is bereikbaar.'
+                return $false
+            }
+
+            $probeText = ($probeResult | ForEach-Object { [string]$_ }) -join "`n"
+            if ([string]::IsNullOrWhiteSpace($probeText)) {
+                Write-Output 'Preflight: remote check faalde zonder fouttekst (mogelijk auth/netwerk/proxy probleem).'
+                Write-Output 'Open login via: https://github.com/login'
+                Write-Output 'Run daarna in terminal: gh auth login --web'
+                Write-Output "Open aanmaakpagina na login: $createUrl"
+                return $true
+            }
+
+            if ($probeText -match 'could not read Username|Authentication failed|permission denied|invalid username or password|terminal prompts disabled|not logged in') {
+                Write-Output 'GitHub login nodig voordat we kunnen pushen.'
+                Write-Output 'Open login via: https://github.com/login'
+                Write-Output 'Run daarna in terminal: gh auth login --web'
+                Write-Output "Open aanmaakpagina na login: $createUrl"
+                try {
+                    Start-Process pwsh -ArgumentList @(
+                        '-NoExit',
+                        '-Command',
+                        'gh auth login --web; gh auth status'
+                    ) | Out-Null
+                    Write-Output 'gh login-terminal geopend.'
+                } catch {
+                    Write-Output 'Kon gh login-terminal niet openen.'
+                }
+                return $true
+            }
+
+            if ($probeText -match 'Repository not found|repository .* not found|HTTP 404|not found') {
+                Write-Output 'GitHub repository bestaat nog niet.'
+                Write-Output "Open aanmaakpagina: $createUrl"
+                Write-Output 'Open login via: https://github.com/login'
+
+                $ghCmd = Get-Command gh -ErrorAction SilentlyContinue
+                if (-not $ghCmd) {
+                    Write-Output 'GitHub CLI (gh) niet gevonden. Installeer gh of maak de repo handmatig aan via de URL hierboven.'
+                    return $true
+                }
+
+                $authResult = & gh auth status 2>&1
+                foreach ($line in $authResult) {
+                    $workflowOutput += [string]$line
+                    Write-Output $line
+                }
+
+                if ($LASTEXITCODE -ne 0) {
+                    Write-Output 'gh is nog niet ingelogd. Login-flow openen...'
+                    try {
+                        Start-Process pwsh -ArgumentList @(
+                            '-NoExit',
+                            '-Command',
+                            'gh auth login --web; gh auth status'
+                        ) | Out-Null
+                        Write-Output 'gh login-terminal geopend. Klik daarna opnieuw op Commit && Push.'
+                    } catch {
+                        Write-Output 'Kon gh login-terminal niet openen. Run handmatig: gh auth login --web'
+                    }
+                    return $true
+                }
+
+                $targetRepo = "$ownerName/$repoName"
+                Write-Output "Probeer repository automatisch aan te maken via gh: $targetRepo"
+                $createResult = & gh repo create $targetRepo --public --confirm 2>&1
+                foreach ($line in $createResult) {
+                    $workflowOutput += [string]$line
+                    Write-Output $line
+                }
+
+                if ($LASTEXITCODE -eq 0) {
+                    Write-Output 'Repository automatisch aangemaakt via gh. Controle van remote bereikbaar...'
+                    $verifyResult = & git ls-remote --heads origin 2>&1
+                    foreach ($line in $verifyResult) {
+                        $workflowOutput += [string]$line
+                        Write-Output $line
+                    }
+
+                    if ($LASTEXITCODE -eq 0) {
+                        Write-Output 'Remote check OK: nieuwe GitHub repository is bereikbaar.'
+                    } else {
+                        Write-Output 'Remote check faalde direct na aanmaak. Controleer rechten/login en probeer opnieuw.'
+                        return $true
+                    }
+
+                    Write-Output 'We gaan door met pushen.'
+                    return $false
+                }
+
+                Write-Output 'Automatische repo-aanmaak via gh is mislukt. Maak de repo handmatig aan en probeer opnieuw.'
+                return $true
+            }
+
+            Write-Output 'Preflight: remote check faalde met onbekende fout. Veiligheidshalve geen push uitgevoerd.'
+            Write-Output 'Open login via: https://github.com/login'
+            Write-Output "Open aanmaakpagina: $createUrl"
+            return $true
+        }
+
+        function Invoke-PreflightAndLog {
+            param([string]$RemoteUrl)
+
+            $result = @(Open-GitHubRepoCreateFlow -RemoteUrl $RemoteUrl)
+            $handled = $false
+            $messages = @()
+
+            foreach ($entry in $result) {
+                if ($entry -is [string]) {
+                    $messages += [string]$entry
+                } elseif ($entry -is [bool]) {
+                    $handled = [bool]$entry
+                }
+            }
+
+            return [pscustomobject]@{
+                Handled  = $handled
+                Messages = $messages
+            }
+        }
+
         function Get-GitOriginUrl {
             param([string]$RepoPath)
             $result = & git -C $RepoPath remote get-url origin 2>$null
@@ -201,6 +501,21 @@ function Start-GitWorkflowJob {
                 return ($result | Select-Object -First 1).Trim()
             }
             return $null
+        }
+
+        function Normalize-RemoteUrl {
+            param([string]$Url)
+
+            if ([string]::IsNullOrWhiteSpace($Url)) {
+                return $null
+            }
+
+            $normalized = $Url.Trim().TrimEnd('/')
+            if ($normalized.EndsWith('.git')) {
+                $normalized = $normalized.Substring(0, $normalized.Length - 4)
+            }
+
+            return $normalized.ToLowerInvariant()
         }
 
         function Get-CurrentBranchName {
@@ -305,7 +620,7 @@ function Start-GitWorkflowJob {
                 }
             }
 
-            Write-Output 'GitHub-repository niet gevonden. Maak de repository eerst aan op GitHub.'
+                    Write-Output 'GitHub-repository niet gevonden; login/create-flow openen.'
             $repoName = $null
             $ownerName = $null
             $newRepoUrl = 'https://github.com/new'
@@ -359,14 +674,14 @@ function Start-GitWorkflowJob {
 
                     Write-Output 'Automatische aanmaak via GitHub CLI is mislukt.'
                 } else {
-                    Write-Output 'GitHub CLI is niet ingelogd. Open gh login-terminal...'
+                    Write-Output 'GitHub CLI is niet ingelogd; login/create-flow openen.'
                     try {
                         Start-Process pwsh -ArgumentList @(
                             '-NoExit',
                             '-Command',
                             'gh auth login; if ($LASTEXITCODE -eq 0) { gh auth status }'
                         ) | Out-Null
-                        Write-Output 'gh login-terminal geopend. Rond login af en klik daarna opnieuw op Commit && Push.'
+                        Write-Output 'gh login/create-terminal geopend. Rond login af en klik daarna opnieuw op Commit && Push.'
                     } catch {
                         Write-Output 'Kon gh login-terminal niet openen. Run handmatig: gh auth login'
                     }
@@ -388,11 +703,43 @@ function Start-GitWorkflowJob {
                 $workflowOutput += [string]$line
                 Write-Output $line
             }
-            if ($LASTEXITCODE -ne 0) { Write-Output 'Git pull is mislukt. Je moet de remote inhoud mogelijk handmatig samenvoegen.'; return $false }
+            if ($LASTEXITCODE -ne 0) {
+                if (Handle-AuthFailureText -Lines $pullResult) { return $false }
+                Write-Output 'Git pull is mislukt. Je moet de remote inhoud mogelijk handmatig samenvoegen.'
+                return $false
+            }
             Write-Output 'Opnieuw pushen...'
             if ($ForcePush) { $retryExit = Run-Git -GitArgs @('push','--force','-u','origin',$PushBranch) } else { $retryExit = Run-Git -GitArgs @('push','-u','origin',$PushBranch) }
             if ($retryExit -ne 0) { Write-Output 'Push mislukt! Controleer remote URL, branch en rechten.'; return $false }
             Write-Output 'Klaar! Je wijzigingen staan nu op GitHub.'
+            return $true
+        }
+
+        function Handle-AuthFailureText {
+            param([string[]]$Lines)
+
+            $outputText = ($Lines | ForEach-Object { [string]$_ }) -join "`n"
+            if ($outputText -notmatch 'could not read Username|Authentication failed|permission denied|support for password authentication|terminal prompts disabled|invalid username or password') {
+                return $false
+            }
+
+            Write-Output 'GitHub-authenticatie lijkt te ontbreken of te zijn verlopen.'
+            $ghCmd = Get-Command gh -ErrorAction SilentlyContinue
+            if ($ghCmd) {
+                try {
+                    Start-Process pwsh -ArgumentList @(
+                        '-NoExit',
+                        '-Command',
+                        'gh auth login; if ($LASTEXITCODE -eq 0) { gh auth status }'
+                    ) | Out-Null
+                    Write-Output 'gh login/create-terminal geopend. Rond login af en klik daarna opnieuw op Commit && Push.'
+                } catch {
+                    Write-Output 'Kon gh login-terminal niet openen. Run handmatig: gh auth login'
+                }
+            } else {
+                Write-Output 'GitHub CLI (gh) is niet gevonden. Installeer gh of log in via Git Credential Manager.'
+            }
+
             return $true
         }
 
@@ -506,10 +853,12 @@ function Start-GitWorkflowJob {
         Set-Location $RepoPath
 
         $remoteUrl = $RemoteUrlInput
+        $autoRemoteConstructed = $false
         if ([string]::IsNullOrWhiteSpace($remoteUrl) -and -not [string]::IsNullOrWhiteSpace($GitHubUsername)) {
             $repoName = Split-Path -Path $RepoPath -Leaf
             if (-not [string]::IsNullOrWhiteSpace($repoName)) {
                 $remoteUrl = "https://github.com/$GitHubUsername/$repoName.git"
+                $autoRemoteConstructed = $true
                 Write-Output 'GitHub URL automatisch opgebouwd:'
                 Write-Output "  $remoteUrl"
             }
@@ -523,8 +872,10 @@ function Start-GitWorkflowJob {
         $statusResult = Run-Git -GitArgs @('status','--short')
 
         Write-Output 'Bestanden toevoegen...'
-        $addResult = Run-Git -GitArgs @('add','-A')
+        $addResult = Run-Git -GitArgs @('add','--verbose','-A')
         if ($addResult -ne 0) { Write-Output 'Git add mislukt.'; return }
+        Write-Output 'Toegevoegde bestanden:'
+        Write-StagedFiles
 
         $originUrl = Get-GitOriginUrl -RepoPath $RepoPath
         if ([string]::IsNullOrWhiteSpace($originUrl) -and -not [string]::IsNullOrWhiteSpace($remoteUrl)) {
@@ -532,6 +883,30 @@ function Start-GitWorkflowJob {
             $remoteAdd = Run-Git -GitArgs @('remote','add','origin',$remoteUrl)
             if ($remoteAdd -ne 0) { Write-Output 'Origin remote kon niet ingesteld worden.'; return }
             $originUrl = Get-GitOriginUrl -RepoPath $RepoPath
+        } elseif ($autoRemoteConstructed -and -not [string]::IsNullOrWhiteSpace($originUrl)) {
+            $currentNormalized = Normalize-RemoteUrl -Url $originUrl
+            $desiredNormalized = Normalize-RemoteUrl -Url $remoteUrl
+            if (-not [string]::IsNullOrWhiteSpace($currentNormalized) -and -not [string]::IsNullOrWhiteSpace($desiredNormalized) -and $currentNormalized -ne $desiredNormalized) {
+                Write-Output 'Origin remote wijkt af van de automatisch opgebouwde GitHub URL.'
+                Write-Output "  Huidig: $originUrl"
+                Write-Output "  Nieuw:  $remoteUrl"
+                Write-Output 'Origin remote wordt aangepast...'
+                $remoteSet = Run-Git -GitArgs @('remote','set-url','origin',$remoteUrl)
+                if ($remoteSet -ne 0) { Write-Output 'Origin remote kon niet worden aangepast.'; return }
+                $originUrl = Get-GitOriginUrl -RepoPath $RepoPath
+            }
+        }
+
+        if ($autoRemoteConstructed -and -not [string]::IsNullOrWhiteSpace($originUrl) -and -not [string]::IsNullOrWhiteSpace($remoteUrl)) {
+            $currentNormalized = Normalize-RemoteUrl -Url $originUrl
+            $desiredNormalized = Normalize-RemoteUrl -Url $remoteUrl
+            if (-not [string]::IsNullOrWhiteSpace($currentNormalized) -and -not [string]::IsNullOrWhiteSpace($desiredNormalized) -and $currentNormalized -ne $desiredNormalized) {
+                Write-Output 'Veiligheidsblok: origin wijst nog steeds naar een andere repository.'
+                Write-Output "  Origin:  $originUrl"
+                Write-Output "  Verwacht: $remoteUrl"
+                Write-Output 'Push is geblokkeerd om fout pushen te voorkomen. Sluit de app, open opnieuw en probeer nogmaals.'
+                return
+            }
         }
 
         $pushBranchInfo = Resolve-PushBranch -RepoPath $RepoPath
@@ -545,9 +920,22 @@ function Start-GitWorkflowJob {
 
         $staged = & git diff --cached --name-only 2>&1
         if (-not $staged) {
+            Write-Output 'Geen staged bestanden gevonden na git add; ga door met bestaande commits pushen.'
             $hasHead = & git rev-parse --verify HEAD 2>$null
             if ($LASTEXITCODE -ne 0) { Write-Output 'Geen commit gevonden om te pushen. Maak eerst een eerste commit.'; return }
             if ([string]::IsNullOrWhiteSpace($originUrl)) { Write-Output 'Geen origin remote gevonden. Commit is lokaal aangemaakt, maar nog niet gepusht.'; return }
+
+            $syncLine = (& git -C $RepoPath status -sb 2>$null | Select-Object -First 1)
+            if ($syncLine -and $syncLine -match '\.\.\.origin/' -and $syncLine -notmatch '\[ahead|\[behind') {
+                Write-Output 'Repo is schoon en al gesynchroniseerd met origin; niets te committen of pushen.'
+                return
+            }
+
+            Write-Output 'GitHub-repo preflight starten...'
+            Write-Output "Preflight remote: $originUrl"
+            $preflight = Invoke-PreflightAndLog -RemoteUrl $originUrl
+            foreach ($message in $preflight.Messages) { Write-Output $message }
+            if ($preflight.Handled) { return }
 
             Write-Output 'Geen nieuwe wijzigingen, maar bestaande commits worden gepusht...'
             if ($ForcePush) { $pushExit = Run-Git -GitArgs @('push','--force','-u','origin',$pushBranch) } else { $pushExit = Run-Git -GitArgs @('push','-u','origin',$pushBranch) }
@@ -585,6 +973,16 @@ function Start-GitWorkflowJob {
                 }
                 if (Test-FetchFirstFailureText -Lines $workflowOutput) {
                     if (-not (Pull-And-RetryPush -RepoPath $RepoPath -OriginUrl $originUrl -PushBranch $pushBranch -ForcePush:$ForcePush)) { return }
+                    return
+                }
+
+                if (Handle-AuthFailureText -Lines $workflowOutput) {
+                    return
+                }
+
+                $preflight = Invoke-PreflightAndLog -RemoteUrl $originUrl
+                foreach ($message in $preflight.Messages) { Write-Output $message }
+                if ($preflight.Handled) {
                     return
                 }
 
@@ -631,6 +1029,10 @@ function Start-GitWorkflowJob {
 
         if ([string]::IsNullOrWhiteSpace($originUrl)) { Write-Output 'Geen origin remote gevonden. Commit is lokaal aangemaakt, maar nog niet gepusht.'; return }
 
+        $preflight = Invoke-PreflightAndLog -RemoteUrl $originUrl
+        foreach ($message in $preflight.Messages) { Write-Output $message }
+        if ($preflight.Handled) { return }
+
         Write-Output 'Pushen naar GitHub...'
         if ($ForcePush) { $pushExit = Run-Git -GitArgs @('push','--force','-u','origin',$pushBranch) } else { $pushExit = Run-Git -GitArgs @('push','-u','origin',$pushBranch) }
         if ($pushExit -ne 0) {
@@ -668,6 +1070,16 @@ function Start-GitWorkflowJob {
             if (Test-FetchFirstFailureText -Lines $workflowOutput) {
                 if (-not (Pull-And-RetryPush -RepoPath $RepoPath -OriginUrl $originUrl -PushBranch $pushBranch -ForcePush:$ForcePush)) { return }
             } else {
+                if (Handle-AuthFailureText -Lines $workflowOutput) {
+                    return
+                }
+
+                $preflight = Invoke-PreflightAndLog -RemoteUrl $originUrl
+                foreach ($message in $preflight.Messages) { Write-Output $message }
+                if ($preflight.Handled) {
+                    return
+                }
+
                 if (Test-LocalAndRemoteHeadEqual -RepoPath $RepoPath -PushBranch $pushBranch) {
                     Write-Output 'Push gaf een foutmelding, maar remote staat al gelijk aan lokaal. Geen actie nodig.'
                     return
@@ -704,14 +1116,14 @@ function Start-GitWorkflowJob {
                         $script:jobOutputCache += $line
 
                         $lineText = [string]$line
-                        if (-not $script:RepoCreatePageOpened -and $lineText -match 'https://github\.com/new\?name=[^\s]+|https://github\.com/new') {
-                            $createUrl = $Matches[0]
+                        if (-not $script:RepoCreatePageOpened -and $lineText -match 'https://github\.com/new\?name=[^\s]+|https://github\.com/new|https://github\.com/login') {
+                            $openUrl = $Matches[0]
                             try {
-                                Start-Process $createUrl | Out-Null
-                                Write-Log "  GitHub aanmaakpagina geopend: $createUrl" ([System.Drawing.Color]::Khaki)
+                                Start-Process $openUrl | Out-Null
+                                Write-Log "  Browser geopend: $openUrl" ([System.Drawing.Color]::Khaki)
                                 $script:RepoCreatePageOpened = $true
                             } catch {
-                                Write-Log "  Kon GitHub aanmaakpagina niet openen. Open handmatig: $createUrl" ([System.Drawing.Color]::Khaki)
+                                Write-Log "  Kon browser niet openen. Open handmatig: $openUrl" ([System.Drawing.Color]::Khaki)
                             }
                         }
 
@@ -731,6 +1143,20 @@ function Start-GitWorkflowJob {
                     if ($result -match 'GitHub URL automatisch opgebouwd') { }
 
                     if ($script:GitJobRepoPath) {
+                        $pushReportedSuccess = $false
+                        foreach ($line in $script:jobOutputCache) {
+                            if ([string]$line -match '^Klaar!') {
+                                $pushReportedSuccess = $true
+                                break
+                            }
+                        }
+
+                        & git -C $script:GitJobRepoPath fetch origin --prune 2>$null | Out-Null
+                        $fetchOk = ($LASTEXITCODE -eq 0)
+                        if (-not $fetchOk) {
+                            Write-Log "  Kon origin niet verversen; status kan verouderd zijn (tijdelijk netwerk/auth/proxy?)." ([System.Drawing.Color]::Khaki)
+                        }
+
                         $syncLine = (& git -C $script:GitJobRepoPath status -sb 2>$null | Select-Object -First 1)
                         if ($syncLine) {
                             Write-Log "`nEindstatus:" ([System.Drawing.Color]::Cyan)
@@ -738,14 +1164,29 @@ function Start-GitWorkflowJob {
                             if ($syncLine -match '\[ahead|\[behind') {
                                 Write-Log "  Let op: lokale en remote branch lopen nog niet volledig gelijk." ([System.Drawing.Color]::Khaki)
                             } elseif ($syncLine -match '\.\.\.origin/') {
-                                & git -C $script:GitJobRepoPath ls-remote --heads origin 2>$null | Out-Null
-                                if ($LASTEXITCODE -eq 0) {
-                                    Write-Log "  OK: lokale branch is gesynchroniseerd met origin." ([System.Drawing.Color]::LightGreen)
+                                if ($fetchOk) {
+                                    & git -C $script:GitJobRepoPath ls-remote --heads origin 2>$null | Out-Null
+                                    if ($LASTEXITCODE -eq 0) {
+                                        Write-Log "  OK: lokale branch is gesynchroniseerd met origin." ([System.Drawing.Color]::LightGreen)
+                                    } elseif ($pushReportedSuccess) {
+                                        Write-Log "  Live remote-check faalde, maar push gaf eerder succes. Controleer later opnieuw met git fetch." ([System.Drawing.Color]::Khaki)
+                                    } else {
+                                        Write-Log "  Remote niet bereikbaar; tracking-status kan verouderd zijn. Controleer repo/rechten op GitHub." ([System.Drawing.Color]::Salmon)
+                                    }
+                                } elseif ($pushReportedSuccess) {
+                                    Write-Log "  Push lijkt gelukt; live remote-check overgeslagen door fetch-fout. Probeer later nog eens." ([System.Drawing.Color]::Khaki)
                                 } else {
                                     Write-Log "  Remote niet bereikbaar; tracking-status kan verouderd zijn. Controleer repo/rechten op GitHub." ([System.Drawing.Color]::Salmon)
                                 }
                             }
                         }
+                    }
+
+                    $savedLogPath = Save-WorkflowLogToRepo -RepoPath $script:GitJobRepoPath
+                    if ($savedLogPath) {
+                        Write-Log "  Log opgeslagen in: $savedLogPath" ([System.Drawing.Color]::LightGreen)
+                    } else {
+                        Write-Log "  Kon log niet opslaan in de projectmap." ([System.Drawing.Color]::Salmon)
                     }
                 }
                 Remove-Job -Job $script:GitJob -Force -ErrorAction SilentlyContinue
@@ -1136,7 +1577,7 @@ if ($guiSettings.ContainsKey("GitHubUsername")) {
 # ─── Push-logica ───────────────────────────────────────────────────────────
 $btnPush.Add_Click({
     $txtLog.Clear()
-    Write-Log "Git Quick Push build: 2026-06-02.4" ([System.Drawing.Color]::SkyBlue)
+    Write-Log "Git Quick Push build: 2026-06-07.2" ([System.Drawing.Color]::SkyBlue)
     Write-Log "Script: $PSScriptRoot\git_quickpush_gui.ps1" ([System.Drawing.Color]::SkyBlue)
     $projectPath = $txtFolder.Text.Trim()
     $commitMsg   = $txtMsg.Text.Trim()
@@ -1275,11 +1716,14 @@ $btnPush.Add_Click({
 
         # Alles toevoegen
         Write-Log "`nBestanden toevoegen..." ([System.Drawing.Color]::Cyan)
-        Invoke-Git -GitArgs @("add", "-A") | Out-Null
+        Invoke-Git -GitArgs @("add", "--verbose", "-A") | Out-Null
+        Write-Log "Toegevoegde bestanden:" ([System.Drawing.Color]::Cyan)
+        Write-StagedFiles -UseLog
 
         # Controleer of er iets te committen is
         $staged = & git diff --cached --name-only 2>&1
         if (-not $staged) {
+            Write-Log "Geen staged bestanden gevonden na git add; ga door met bestaande commits pushen." ([System.Drawing.Color]::Khaki)
             # Geen nieuwe commit nodig; probeer wel eerste push te doen indien mogelijk.
             $originUrl = Get-GitOriginUrl -RepoPath $repoRoot
             if ([string]::IsNullOrWhiteSpace($originUrl) -and -not [string]::IsNullOrWhiteSpace($remoteUrlInput)) {
@@ -1299,6 +1743,13 @@ $btnPush.Add_Click({
                     return
                 }
 
+                $syncLine = (& git -C $repoRoot status -sb 2>$null | Select-Object -First 1)
+                if ($syncLine -and $syncLine -match '\.\.\.origin/' -and $syncLine -notmatch '\[ahead|\[behind') {
+                    Write-Log "Repo is schoon en al gesynchroniseerd met origin; niets te committen of pushen." ([System.Drawing.Color]::LightGreen)
+                    return
+                }
+
+                Write-Log "GitHub-repo preflight starten..." ([System.Drawing.Color]::Khaki)
                 $pushBranchInfo = Resolve-PushBranch -RepoPath $repoRoot
                 $currentBranch = $pushBranchInfo.CurrentBranch
                 $pushBranch = $pushBranchInfo.PushBranch
