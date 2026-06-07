@@ -296,7 +296,8 @@ function Start-GitWorkflowJob {
         [string]$CommitMsg,
         [string]$GitHubUsername,
         [string]$RemoteUrlInput,
-        [bool]$ForcePush
+        [bool]$ForcePush,
+        [bool]$CommitOnly
     )
 
     $jobScript = {
@@ -306,7 +307,8 @@ function Start-GitWorkflowJob {
             [string]$CommitMsg,
             [string]$GitHubUsername,
             [string]$RemoteUrlInput,
-            [bool]$ForcePush
+            [bool]$ForcePush,
+            [bool]$CommitOnly
         )
 
         $ErrorActionPreference = 'Stop'
@@ -873,7 +875,19 @@ function Start-GitWorkflowJob {
 
         Write-Output 'Bestanden toevoegen...'
         $addResult = Run-Git -GitArgs @('add','--verbose','-A')
-        if ($addResult -ne 0) { Write-Output 'Git add mislukt.'; return }
+        if ($addResult -ne 0) {
+            Write-Output 'Git add met --verbose mislukt; herprobeer zonder --verbose...'
+            $addRetryResult = Run-Git -GitArgs @('add','-A')
+            if ($addRetryResult -ne 0) {
+                if (Test-Path (Join-Path $RepoPath '.git\index.lock')) {
+                    Write-Output 'Git add mislukt: index.lock gevonden. Sluit andere git-processen en probeer opnieuw.'
+                } else {
+                    Write-Output 'Git add mislukt.'
+                }
+                return
+            }
+            Write-Output 'Git add retry zonder --verbose gelukt.'
+        }
         Write-Output 'Toegevoegde bestanden:'
         Write-StagedFiles
 
@@ -920,6 +934,12 @@ function Start-GitWorkflowJob {
 
         $staged = & git diff --cached --name-only 2>&1
         if (-not $staged) {
+            if ($CommitOnly) {
+                Write-Output 'Geen staged bestanden gevonden na git add; niets te committen.'
+                Write-Output 'Alleen commit-modus actief: push wordt overgeslagen.'
+                return
+            }
+
             Write-Output 'Geen staged bestanden gevonden na git add; ga door met bestaande commits pushen.'
             $hasHead = & git rev-parse --verify HEAD 2>$null
             if ($LASTEXITCODE -ne 0) { Write-Output 'Geen commit gevonden om te pushen. Maak eerst een eerste commit.'; return }
@@ -1017,6 +1037,10 @@ function Start-GitWorkflowJob {
         if ($commitExit -ne 0) {
             $commitText = ($commitResult | ForEach-Object { [string]$_ }) -join "`n"
             if ($commitText -match 'nothing to commit|working tree clean') {
+                if ($CommitOnly) {
+                    Write-Output 'Geen nieuwe commit nodig; alleen commit-modus actief, push wordt overgeslagen.'
+                    return
+                }
                 Write-Output 'Geen nieuwe commit nodig; we proberen bestaande commits te pushen.'
             } elseif ($commitText -match 'empty commit message|Aborting commit due to empty commit message') {
                 Write-Output 'Commit message ontbreekt. Vul een commit message in.'
@@ -1025,6 +1049,11 @@ function Start-GitWorkflowJob {
                 Write-Output 'Commit mislukt.'
                 return
             }
+        }
+
+        if ($CommitOnly) {
+            Write-Output 'Commit afgerond. Alleen commit-modus actief: push wordt overgeslagen.'
+            return
         }
 
         if ([string]::IsNullOrWhiteSpace($originUrl)) { Write-Output 'Geen origin remote gevonden. Commit is lokaal aangemaakt, maar nog niet gepusht.'; return }
@@ -1101,7 +1130,7 @@ function Start-GitWorkflowJob {
     $script:jobOutputCache = @()
     $script:GitJobRepoPath = $RepoPath
     $script:RepoCreatePageOpened = $false
-    $script:GitJob = Start-Job -ScriptBlock $jobScript -ArgumentList $RepoPath, $ProjectPath, $CommitMsg, $GitHubUsername, $RemoteUrlInput, $ForcePush
+    $script:GitJob = Start-Job -ScriptBlock $jobScript -ArgumentList $RepoPath, $ProjectPath, $CommitMsg, $GitHubUsername, $RemoteUrlInput, $ForcePush, $CommitOnly
     $script:GitJobOutputIndex = 0
 
     if (-not $script:GitJobTimer) {
@@ -1144,11 +1173,36 @@ function Start-GitWorkflowJob {
 
                     if ($script:GitJobRepoPath) {
                         $pushReportedSuccess = $false
+                        $workflowReportedFailure = $false
                         foreach ($line in $script:jobOutputCache) {
-                            if ([string]$line -match '^Klaar!') {
+                            if ([string]$line -match '^Klaar!|^Commit afgerond\. Alleen commit-modus actief') {
                                 $pushReportedSuccess = $true
                                 break
                             }
+                            if ([string]$line -match 'mislukt|Fout:') {
+                                $workflowReportedFailure = $true
+                            }
+                        }
+
+                        if (-not $pushReportedSuccess -and $workflowReportedFailure) {
+                            Write-Log "  Workflow eindigde met fout; remote-statuscontrole overgeslagen." ([System.Drawing.Color]::Khaki)
+                            $savedLogPath = Save-WorkflowLogToRepo -RepoPath $script:GitJobRepoPath
+                            if ($savedLogPath) {
+                                Write-Log "  Log opgeslagen in: $savedLogPath" ([System.Drawing.Color]::LightGreen)
+                            } else {
+                                Write-Log "  Kon log niet opslaan in de projectmap." ([System.Drawing.Color]::Salmon)
+                            }
+
+                            Remove-Job -Job $script:GitJob -Force -ErrorAction SilentlyContinue
+                            $script:GitJob = $null
+                            $script:GitJobRepoPath = $null
+                            $script:RepoCreatePageOpened = $false
+                            $btnPush.Enabled = $true
+                            $btnBrowse.Enabled = $true
+                            $btnClear.Enabled = $true
+                            $btnGhLogin.Enabled = $true
+                            $btnClose.Enabled = $true
+                            return
                         }
 
                         & git -C $script:GitJobRepoPath fetch origin --prune 2>$null | Out-Null
@@ -1487,10 +1541,34 @@ $chkForce.Size = New-Object System.Drawing.Size(620, 22)
 $chkForce.ForeColor = [System.Drawing.Color]::Orange
 $form.Controls.Add($chkForce)
 
+# Checkbox: alleen commit (geen push)
+$chkCommitOnly = New-Object System.Windows.Forms.CheckBox
+$chkCommitOnly.Text = "Alleen commit lokaal (niet pushen naar GitHub)"
+$chkCommitOnly.Location = New-Object System.Drawing.Point(15, 194)
+$chkCommitOnly.Size = New-Object System.Drawing.Size(620, 22)
+$chkCommitOnly.ForeColor = [System.Drawing.Color]::Khaki
+$chkCommitOnly.Add_CheckedChanged({
+    if ($chkCommitOnly.Checked) {
+        $chkForce.Checked = $false
+        $chkForce.Enabled = $false
+        if ($btnPush) {
+            $btnPush.Text = "Commit naar Git"
+            $btnPush.BackColor = [System.Drawing.Color]::FromArgb(0, 153, 102)
+        }
+    } else {
+        $chkForce.Enabled = $true
+        if ($btnPush) {
+            $btnPush.Text = "Commit naar Git / Push naar GitHub"
+            $btnPush.BackColor = [System.Drawing.Color]::FromArgb(0, 122, 204)
+        }
+    }
+})
+$form.Controls.Add($chkCommitOnly)
+
 # Knop: Push uitvoeren
 $btnPush = New-Object System.Windows.Forms.Button
-$btnPush.Text = "Commit && Push naar GitHub"
-$btnPush.Location = New-Object System.Drawing.Point(15, 202)
+$btnPush.Text = "Commit naar Git / Push naar GitHub"
+$btnPush.Location = New-Object System.Drawing.Point(15, 226)
 $btnPush.Size = New-Object System.Drawing.Size(620, 34)
 $btnPush.BackColor = [System.Drawing.Color]::FromArgb(0, 122, 204)
 $btnPush.ForeColor = [System.Drawing.Color]::White
@@ -1500,8 +1578,8 @@ $form.Controls.Add($btnPush)
 
 # Logvenster
 $txtLog = New-Object System.Windows.Forms.RichTextBox
-$txtLog.Location = New-Object System.Drawing.Point(15, 248)
-$txtLog.Size = New-Object System.Drawing.Size(620, 240)
+$txtLog.Location = New-Object System.Drawing.Point(15, 272)
+$txtLog.Size = New-Object System.Drawing.Size(620, 216)
 $txtLog.BackColor = [System.Drawing.Color]::FromArgb(20, 20, 20)
 $txtLog.ForeColor = [System.Drawing.Color]::LightGray
 $txtLog.ReadOnly = $true
@@ -1577,13 +1655,14 @@ if ($guiSettings.ContainsKey("GitHubUsername")) {
 # ─── Push-logica ───────────────────────────────────────────────────────────
 $btnPush.Add_Click({
     $txtLog.Clear()
-    Write-Log "Git Quick Push build: 2026-06-07.2" ([System.Drawing.Color]::SkyBlue)
+    Write-Log "Git Quick Push build: 2026-06-07.3" ([System.Drawing.Color]::SkyBlue)
     Write-Log "Script: $PSScriptRoot\git_quickpush_gui.ps1" ([System.Drawing.Color]::SkyBlue)
     $projectPath = $txtFolder.Text.Trim()
     $commitMsg   = $txtMsg.Text.Trim()
     $githubUserInput = $txtUser.Text.Trim()
     $remoteUrlInput = $txtRemote.Text.Trim()
     $forcePush   = $chkForce.Checked
+    $commitOnly  = $chkCommitOnly.Checked
     $repoRoot    = $null
     $isNewRepo   = $false
     $originUrl   = $null
@@ -1668,7 +1747,7 @@ $btnPush.Add_Click({
         # Als padresolutie faalt, ga gewoon verder met normale workflow.
     }
 
-    Start-GitWorkflowJob -RepoPath $repoRoot -ProjectPath $projectPath -CommitMsg $commitMsg -GitHubUsername $githubUserInput -RemoteUrlInput $remoteUrlInput -ForcePush $forcePush
+    Start-GitWorkflowJob -RepoPath $repoRoot -ProjectPath $projectPath -CommitMsg $commitMsg -GitHubUsername $githubUserInput -RemoteUrlInput $remoteUrlInput -ForcePush $forcePush -CommitOnly $commitOnly
     return
 
     # Navigeer naar projectmap
