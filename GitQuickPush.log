@@ -1,0 +1,45 @@
+Git Quick Push log saved at: 2026-06-07 15:01:15
+Script: C:\Python_W_new\PTools\GitQuickPush\git_quickpush_gui.ps1
+
+Git Quick Push build: 2026-06-07.3
+Script: C:\Python_W_new\PTools\GitQuickPush\git_quickpush_gui.ps1
+Gekozen map ligt binnen git-repository:
+  C:/Python_W_new/PTools/GitQuickPush
+  GitHub URL automatisch opgebouwd:
+    https://github.com/EddySoc/GitQuickPush.git
+  VS Code Save All triggeren...
+  Huidige git status:
+  Bestanden toevoegen...
+  Git add met --verbose mislukt; herprobeer zonder --verbose...
+  Git add retry zonder --verbose gelukt.
+  Toegevoegde bestanden:
+    [M] git_quickpush_gui.ps1
+  Te committen bestanden:
+  Committen...
+  [master 2afbae2] added posibility commit only
+   1 file changed, 90 insertions(+), 11 deletions(-)
+  Preflight: remote check via git ls-remote...
+  GitHub repository bestaat nog niet.
+  Browser geopend: https://github.com/new?name=GitQuickPush
+  Open aanmaakpagina: https://github.com/new?name=GitQuickPush
+  Open login via: https://github.com/login
+  github.com
+    Ô£ô Logged in to github.com account EddySoc (keyring)
+    - Active account: true
+    - Git operations protocol: https
+    - Token: gho_************************************
+    - Token scopes: 'delete_repo', 'gist', 'read:org', 'repo', 'workflow'
+  Probeer repository automatisch aan te maken via gh: EddySoc/GitQuickPush
+  https://github.com/EddySoc/GitQuickPush
+  Repository automatisch aangemaakt via gh. Controle van remote bereikbaar...
+  Remote check OK: nieuwe GitHub repository is bereikbaar.
+  We gaan door met pushen.
+  Pushen naar GitHub...
+  2afbae2cfc3342aa349ffeb2af3558cd8499c1a3	refs/heads/master
+  Preflight OK: remote repository is bereikbaar.
+  Push gaf een foutmelding, maar remote staat al gelijk aan lokaal. Geen actie nodig.
+
+Eindstatus:
+  ## master...origin/master
+  OK: lokale branch is gesynchroniseerd met origin.
+

@@ -1007,7 +1007,7 @@ function Start-GitWorkflowJob {
                 }
 
                 if (Test-LocalAndRemoteHeadEqual -RepoPath $RepoPath -PushBranch $pushBranch) {
-                    Write-Output 'Push gaf een foutmelding, maar remote staat al gelijk aan lokaal. Geen actie nodig.'
+                    Write-Output 'Push gaf een foutmelding, maar de remote is al synchroon met de lokale HEAD. Geen actie nodig.'
                     return
                 }
 
@@ -1110,7 +1110,7 @@ function Start-GitWorkflowJob {
                 }
 
                 if (Test-LocalAndRemoteHeadEqual -RepoPath $RepoPath -PushBranch $pushBranch) {
-                    Write-Output 'Push gaf een foutmelding, maar remote staat al gelijk aan lokaal. Geen actie nodig.'
+                    Write-Output 'Push gaf een foutmelding, maar de remote is al synchroon met de lokale HEAD. Geen actie nodig.'
                     return
                 }
 
@@ -1175,7 +1175,7 @@ function Start-GitWorkflowJob {
                         $pushReportedSuccess = $false
                         $workflowReportedFailure = $false
                         foreach ($line in $script:jobOutputCache) {
-                            if ([string]$line -match '^Klaar!|^Commit afgerond\. Alleen commit-modus actief') {
+                            if ([string]$line -match '^Klaar!|^Commit afgerond\. Alleen commit-modus actief|^Push gaf een foutmelding, maar remote staat al gelijk aan lokaal\. Geen actie nodig\.$') {
                                 $pushReportedSuccess = $true
                                 break
                             }
